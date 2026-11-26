@@ -1,7 +1,11 @@
 use flydock::lifecycle::{
-    LifecycleState, LogBuffer, management_port_available, management_port_from_config,
+    LifecycleState, LogBuffer, command_output_with_timeout, management_port_available,
+    management_port_from_config,
 };
 use std::net::TcpListener;
+#[cfg(windows)]
+use std::process::Command;
+use std::time::Duration;
 
 #[test]
 fn log_buffer_keeps_only_the_newest_bounded_output() {
@@ -96,6 +100,28 @@ fn graceful_stop_does_not_connect_to_an_unrelated_listener() {
         std::io::ErrorKind::WouldBlock,
         "disabled stop must not connect to a listener that has not been attributed to FlyDock"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn command_output_with_timeout_captures_successful_child_output() {
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", "Write-Output fixture-output"]);
+
+    let output = command_output_with_timeout(&mut command, Duration::from_secs(5)).unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "fixture-output");
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn command_output_with_timeout_terminates_and_reaps_expired_child() {
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"]);
+
+    let error = command_output_with_timeout(&mut command, Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
 }
 
 #[test]

@@ -2,13 +2,16 @@ use crate::registration::{Registration, validate_registration};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 #[cfg(not(windows))]
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_LOG_BYTES: usize = 64 * 1024;
 
@@ -171,13 +174,398 @@ fn resolve_config_number(value: &str, property: &str, java_opts: &[&str]) -> Res
     }
 }
 
+const MAX_COMMAND_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(test)]
+mod temporary_output_cleanup_tests {
+    use super::{
+        TemporaryOutput, cleanup_temporary_outputs, combine_primary_and_cleanup,
+        create_temporary_output_pair, release_command_output_handles, release_then_cleanup,
+    };
+    use std::io;
+    use std::process::Stdio;
+
+    #[test]
+    fn cleanup_error_is_reported_without_masking_primary_error() {
+        let directory = std::env::temp_dir().join(format!(
+            "flydock-cleanup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let output = directory.join("output.tmp");
+        std::fs::write(&output, b"fixture").unwrap();
+
+        let primary = io::Error::new(io::ErrorKind::InvalidData, "primary failure");
+        let error = cleanup_temporary_outputs(
+            Err::<(), _>(primary),
+            &[output.clone()],
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected cleanup denial")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("primary failure"));
+        assert!(error.to_string().contains("PermissionDenied"));
+        assert!(error.to_string().contains("injected cleanup denial"));
+        assert_eq!(std::fs::read(&output).unwrap(), b"fixture");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn terminate_failure_is_appended_without_masking_primary_failure() {
+        let primary = io::Error::new(io::ErrorKind::TimedOut, "child exceeded deadline");
+        let error = combine_primary_and_cleanup::<()>(
+            Err(primary),
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected terminate denial")),
+            "terminate and reap child",
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("child exceeded deadline"));
+        assert!(error.to_string().contains("injected terminate denial"));
+    }
+
+    #[test]
+    fn second_output_creation_failure_reports_first_file_cleanup_failure() {
+        let directory = std::env::temp_dir().join(format!(
+            "flydock-cleanup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let output = directory.join("first.tmp");
+        let mut calls = 0;
+        let result = create_temporary_output_pair(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    let file = std::fs::File::create(&output)?;
+                    Ok((TemporaryOutput(output.clone()), file))
+                } else {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "injected second create failure"))
+                }
+            },
+            |path| {
+                assert_eq!(path, output.as_path());
+                assert!(output.exists(), "first temporary output was not created");
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected first cleanup failure"))
+            },
+        );
+
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("second output creation unexpectedly succeeded"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("injected second create failure"));
+        assert!(error.to_string().contains("injected first cleanup failure"));
+        assert_eq!(calls, 2);
+        assert!(!output.exists(), "best-effort Drop cleanup did not run");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn output_handles_are_released_before_cleanup_runs() {
+        let directory = std::env::temp_dir().join(format!(
+            "flydock-cleanup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let output = directory.join("output.tmp");
+        let handle = std::fs::File::create(&output).unwrap();
+        let mut command = std::process::Command::new("unused-fixture-command");
+        command.stdout(Stdio::from(handle));
+
+        release_then_cleanup(
+            Ok(()),
+            || release_command_output_handles(&mut command),
+            || std::fs::remove_file(&output),
+        )
+        .unwrap();
+        assert!(!output.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cleanup_error_is_returned_when_there_is_no_primary_error() {
+        let directory = std::env::temp_dir().join(format!(
+            "flydock-cleanup-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let output = directory.join("output.tmp");
+        std::fs::write(&output, b"fixture").unwrap();
+
+        let error = cleanup_temporary_outputs(
+            Ok::<(), io::Error>(()),
+            &[output.clone()],
+            |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected cleanup denial")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("injected cleanup denial"));
+        assert_eq!(std::fs::read(&output).unwrap(), b"fixture");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+fn combine_primary_and_cleanup<T>(
+    result: io::Result<T>,
+    cleanup_result: io::Result<()>,
+    context: &str,
+) -> io::Result<T> {
+    match (result, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(value), Err(error)) if error.kind() == io::ErrorKind::NotFound => Ok(value),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(cleanup_error)) if cleanup_error.kind() == io::ErrorKind::NotFound => {
+            Err(error)
+        }
+        (Err(error), Err(cleanup_error)) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}; additionally failed to {context}: {cleanup_error:?}: {cleanup_error}"),
+        )),
+    }
+}
+
+fn cleanup_temporary_outputs<T>(
+    result: io::Result<T>,
+    paths: &[PathBuf],
+    mut remove_file: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<T> {
+    let mut cleanup_errors = Vec::new();
+    for path in paths {
+        if let Err(error) = remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            cleanup_errors.push(error);
+        }
+    }
+    let cleanup_result = cleanup_errors.into_iter().reduce(|first, next| {
+        io::Error::new(
+            first.kind(),
+            format!("{first}; additionally failed to remove temporary output: {next:?}: {next}"),
+        )
+    });
+    combine_primary_and_cleanup(
+        result,
+        cleanup_result.map_or(Ok(()), Err),
+        "remove temporary output",
+    )
+}
+
+fn release_then_cleanup<T>(
+    result: io::Result<T>,
+    release_handles: impl FnOnce(),
+    cleanup: impl FnOnce() -> io::Result<()>,
+) -> io::Result<T> {
+    release_handles();
+    combine_primary_and_cleanup(result, cleanup(), "remove temporary output")
+}
+
+fn release_command_output_handles(command: &mut Command) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+}
+
+struct TemporaryOutput(PathBuf);
+
+fn create_temporary_output_pair(
+    mut create: impl FnMut() -> io::Result<(TemporaryOutput, File)>,
+    mut remove_file: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<((TemporaryOutput, File), (TemporaryOutput, File))> {
+    let first = create()?;
+    match create() {
+        Ok(second) => Ok((first, second)),
+        Err(error) => {
+            let (temporary, file) = first;
+            drop(file);
+            combine_primary_and_cleanup(
+                Err(error),
+                remove_file(&temporary.0),
+                "remove first temporary output after second output creation failed",
+            )
+        }
+    }
+}
+
+impl Drop for TemporaryOutput {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_temporary_output() -> io::Result<(TemporaryOutput, File)> {
+    static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "flydock-command-output-{}-{id}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((TemporaryOutput(path), file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique command output file",
+    ))
+}
+
+fn read_temporary_output(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut output = Vec::new();
+    file.by_ref()
+        .take(MAX_COMMAND_OUTPUT_BYTES + 1)
+        .read_to_end(&mut output)?;
+    if output.len() as u64 > MAX_COMMAND_OUTPUT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "child process output exceeded the capture limit",
+        ));
+    }
+    Ok(output)
+}
+
+fn output_exceeds_capture_limit(paths: &[&Path]) -> io::Result<bool> {
+    for path in paths {
+        if fs::metadata(path)?.len() > MAX_COMMAND_OUTPUT_BYTES {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn terminate_and_reap(child: &mut Child) -> io::Result<()> {
+    match child.kill() {
+        Err(kill_error) => return match child.try_wait() {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) | Err(_) => Err(kill_error),
+        },
+        Ok(()) => {}
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "child process did not exit after termination request",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn cleanup_after_error(child: &mut Child, error: io::Error) -> io::Error {
+    match terminate_and_reap(child) {
+        Ok(()) => error,
+        Err(cleanup_error) => io::Error::new(
+            error.kind(),
+            format!("{error}; additionally failed to terminate and reap child: {cleanup_error}"),
+        ),
+    }
+}
+
+/// Runs a direct child process and returns its captured output with a process-execution timeout.
+///
+/// Output is redirected to temporary files so full or inherited pipes cannot stall collection.
+/// Each stream is checked against a 16 MiB threshold while the child runs and capped when read
+/// back. The polling check is not a hard disk quota: a child can write additional bytes between
+/// checks. On timeout, output overflow, or process-query failure, the retained child handle is
+/// used to attempt termination and reaping of the direct child.
+pub fn command_output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    let ((stdout_path, stdout_file), (stderr_path, stderr_file)) =
+        create_temporary_output_pair(|| create_temporary_output(), |path| fs::remove_file(path))?;
+    let output_paths = [stdout_path.0.clone(), stderr_path.0.clone()];
+    let result = (|| {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .spawn()?;
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match output_exceeds_capture_limit(&[&stdout_path.0, &stderr_path.0]) {
+                Ok(true) => {
+                    return Err(cleanup_after_error(
+                        &mut child,
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "child process output exceeded the capture limit",
+                        ),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => return Err(cleanup_after_error(&mut child, error)),
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => return Err(cleanup_after_error(&mut child, error)),
+            }
+            if Instant::now() >= deadline {
+                return Err(cleanup_after_error(
+                    &mut child,
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "child process exceeded its execution deadline",
+                    ),
+                ));
+            }
+            thread::sleep(Duration::from_millis(10).min(timeout));
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: read_temporary_output(&stdout_path.0)?,
+            stderr: read_temporary_output(&stderr_path.0)?,
+        })
+    })();
+    release_then_cleanup(
+        result,
+        || release_command_output_handles(command),
+        || cleanup_temporary_outputs(Ok(()), &output_paths, |path| fs::remove_file(path)),
+    )
+}
+
 pub fn management_port_available(port: u16) -> bool {
     #[cfg(windows)]
     {
         // netstat covers IPv4/IPv6 and loopback-only listeners; failed or malformed queries fail closed.
-        let Ok(output) = Command::new("netstat.exe")
-            .args(["-ano", "-p", "tcp"])
-            .output()
+        let Ok(output) = command_output_with_timeout(
+            Command::new("netstat.exe").args(["-ano", "-p", "tcp"]),
+            Duration::from_secs(3),
+        )
         else {
             return false;
         };
