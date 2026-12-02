@@ -87,6 +87,13 @@ pub fn validate_registration(registration: &Registration) -> Result<(), Registra
             "standalone.xml debe estar dentro de la carpeta de WildFly",
         ));
     }
+    let configuration_directory = fs::canonicalize(wildfly_home.join("standalone/configuration"))
+        .map_err(|_| invalid("No se encontró la carpeta standalone/configuration de WildFly"))?;
+    if config.parent() != Some(configuration_directory.as_path()) {
+        return Err(invalid(
+            "standalone.xml debe estar en la carpeta standalone/configuration de WildFly",
+        ));
+    }
     Ok(())
 }
 

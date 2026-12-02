@@ -1,11 +1,55 @@
 use flydock::lifecycle::{
     LifecycleState, LogBuffer, command_output_with_timeout, management_port_available,
-    management_port_from_config,
+    management_port_from_config, standalone_config_argument,
 };
 use std::net::TcpListener;
 #[cfg(windows)]
 use std::process::Command;
 use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT_CONFIG_TEST: AtomicUsize = AtomicUsize::new(0);
+
+#[test]
+fn standalone_config_argument_is_relative_to_wildfly_configuration_directory() {
+    let directory = std::env::temp_dir().join(format!(
+        "flydock-config-argument-test-{}-{}",
+        std::process::id(),
+        NEXT_CONFIG_TEST.fetch_add(1, Ordering::Relaxed)
+    ));
+    let home = directory.join("wildfly");
+    let config_dir = home.join("standalone/configuration");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config = config_dir.join("standalone.xml");
+    std::fs::write(&config, "<server/>").unwrap();
+
+    assert_eq!(
+        standalone_config_argument(&home, &config).unwrap(),
+        std::path::Path::new("standalone.xml")
+    );
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn standalone_config_argument_rejects_an_unsupported_config_location() {
+    let directory = std::env::temp_dir().join(format!(
+        "flydock-config-argument-test-{}-{}",
+        std::process::id(),
+        NEXT_CONFIG_TEST.fetch_add(1, Ordering::Relaxed)
+    ));
+    let home = directory.join("wildfly");
+    let config_dir = home.join("standalone/configuration");
+    let unsupported_dir = home.join("custom");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&unsupported_dir).unwrap();
+    let config = unsupported_dir.join("standalone.xml");
+    std::fs::write(&config, "<server/>").unwrap();
+
+    assert!(standalone_config_argument(&home, &config).is_err());
+
+    std::fs::remove_dir_all(directory).unwrap();
+}
 
 #[test]
 fn log_buffer_keeps_only_the_newest_bounded_output() {
@@ -125,8 +169,8 @@ fn command_output_with_timeout_terminates_and_reaps_expired_child() {
 }
 
 #[test]
-fn lifecycle_state_does_not_claim_running_after_exit() {
-    assert_eq!(LifecycleState::Stopped.label(), "Detenido");
-    assert_eq!(LifecycleState::Running.label(), "En ejecución");
-    assert_eq!(LifecycleState::Unknown.label(), "Desconocido");
+fn lifecycle_state_describes_only_the_tracked_launcher_process() {
+    assert_eq!(LifecycleState::Stopped.label(), "Lanzador detenido");
+    assert_eq!(LifecycleState::Running.label(), "Lanzador en ejecución");
+    assert_eq!(LifecycleState::Unknown.label(), "Estado del lanzador desconocido");
 }

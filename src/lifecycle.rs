@@ -15,6 +15,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_LOG_BYTES: usize = 64 * 1024;
 
+/// Produces the `-c` value WildFly resolves relative to standalone/configuration.
+pub fn standalone_config_argument(home: &Path, config: &Path) -> io::Result<PathBuf> {
+    let home = fs::canonicalize(home)?;
+    let config = fs::canonicalize(config)?;
+    let configuration_directory = fs::canonicalize(home.join("standalone/configuration"))?;
+    if config.parent() != Some(configuration_directory.as_path()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "standalone.xml must be located in WildFly's standalone/configuration directory",
+        ));
+    }
+    config
+        .file_name()
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid standalone config path"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LifecycleState {
     Stopped,
@@ -25,9 +42,9 @@ pub enum LifecycleState {
 impl LifecycleState {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Stopped => "Detenido",
-            Self::Running => "En ejecución",
-            Self::Unknown => "Desconocido",
+            Self::Stopped => "Lanzador detenido",
+            Self::Running => "Lanzador en ejecución",
+            Self::Unknown => "Estado del lanzador desconocido",
         }
     }
 }
@@ -690,7 +707,10 @@ impl LifecycleController {
             .arg("/C")
             .arg(executable)
             .arg("-c")
-            .arg(&registration.standalone_config)
+            .arg(standalone_config_argument(
+                home,
+                Path::new(&registration.standalone_config),
+            )?)
             .current_dir(home)
             .env("JAVA_HOME", &registration.java_home)
             .stdin(Stdio::null())

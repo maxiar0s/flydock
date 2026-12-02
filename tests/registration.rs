@@ -111,6 +111,17 @@ fn rejects_a_directory_without_the_windows_wildfly_marker() {
 }
 
 #[test]
+fn rejects_config_outside_wildfly_standalone_configuration_directory() {
+    let fixture = Fixture::new();
+    let mut registration = fixture.registration();
+    let unsupported = fixture.0.join("wildfly/custom/standalone.xml");
+    write_config(&unsupported);
+    registration.standalone_config = unsupported.to_string_lossy().into_owned();
+
+    assert!(validate_registration(&registration).is_err());
+}
+
+#[test]
 fn removes_failed_rename_temporary_file_and_allows_retry() {
     let fixture = Fixture::new();
     let store = RegistrationStore::new(fixture.0.join("app-data/registrations.json"));
