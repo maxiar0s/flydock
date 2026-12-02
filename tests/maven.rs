@@ -2,6 +2,8 @@ use flydock::maven::{
     BuildAction, MavenSettings, MavenSettingsStore, MavenTool, registered_server_identity,
     resolve_maven_tool, run_build, validate_project_directory, validate_war_file,
 };
+#[cfg(windows)]
+use flydock::maven::run_build_with_job_observer;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -306,22 +308,100 @@ fn timeout_terminates_the_entire_fake_cmd_descendant_job_before_returning() {
     fs::write(
         &executable,
         format!(
-            "@echo off\r\nstart \"\" /B powershell.exe -NoProfile -Command \"Set-Content -LiteralPath '{}' -Value started; Start-Sleep -Milliseconds 4000; Set-Content -LiteralPath '{}' -Value orphan\"\r\nping 127.0.0.1 -n 30 > nul\r\n",
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 30; Set-Content -LiteralPath '{}' -Value orphan\"\r\n",
             started.display(), marker.display()
         ),
     ).unwrap();
-    let result = run_build(
-        &project,
-        &MavenTool::Executable(executable),
-        BuildAction::Package,
-        Duration::from_secs(3),
-        32,
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel(1);
+    let build = std::thread::spawn(move || {
+        run_build_with_job_observer(
+            &project,
+            &MavenTool::Executable(executable),
+            BuildAction::Package,
+            Duration::from_secs(10),
+            32,
+            move |job| job_tx.send(job).expect("test must retain the exact Maven Job Object handle"),
+        )
+    });
+    let job = job_rx.recv_timeout(Duration::from_secs(5)).expect("job handle must be duplicated before the fixture starts");
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    const IMAGE_PATH_CAPACITY: usize = 32768;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn QueryFullProcessImageNameW(handle: *mut std::ffi::c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        fn IsProcessInJob(process: *mut std::ffi::c_void, job: *mut std::ffi::c_void, result: *mut i32) -> i32;
+    }
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let descendant_pid = loop {
+        match fs::read_to_string(&started) {
+            Ok(pid) => break pid.trim().parse::<u32>().expect("fixture descendant must signal a valid process ID"),
+            Err(_) if std::time::Instant::now() < start_deadline => std::thread::sleep(Duration::from_millis(10)),
+            Err(error) => panic!("fixture descendant must signal its process ID before timeout cleanup: {error}"),
+        }
+    };
+    let process = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, descendant_pid) };
+    assert!(!process.is_null(), "fixture descendant must be openable while it is running");
+    let mut process = FixtureProcessHandle { handle: process, verified_fixture: false };
+    assert_eq!(
+        unsafe { WaitForSingleObject(process.handle, 0) },
+        WAIT_TIMEOUT,
+        "fixture descendant must still be running after signaling started and before timeout cleanup",
     );
-    assert!(started.exists(), "fixture descendant must start before timeout cleanup");
-    let error = result.unwrap_err();
+
+    let mut image_path = vec![0_u16; IMAGE_PATH_CAPACITY];
+    let mut image_path_len = image_path.len() as u32;
+    assert_ne!(unsafe { QueryFullProcessImageNameW(process.handle, 0, image_path.as_mut_ptr(), &mut image_path_len) }, 0);
+    let image_path = String::from_utf16_lossy(&image_path[..image_path_len as usize]);
+    assert!(image_path.to_ascii_lowercase().ends_with("\\powershell.exe"), "PID must identify the fixture PowerShell descendant, got {image_path}");
+    process.verified_fixture = true;
+    let in_exact_job_before_timeout = unsafe { job.contains_process_handle(process.handle) }.expect("fixture process membership in the exact FlyDock job must be queryable before timeout");
+    assert!(in_exact_job_before_timeout, "fixture descendant must belong to FlyDock's specific Job Object before timeout");
+    let active_before_timeout = job.active_processes().expect("exact FlyDock Job Object accounting must be queryable before timeout");
+    assert!(active_before_timeout > 0, "exact FlyDock Job Object must account for active fixture processes before timeout");
+    let error = build.join().expect("Maven build thread must complete").unwrap_err();
     assert!(error.to_string().contains("tiempo límite"), "timeout status must be reported: {error}");
-    std::thread::sleep(Duration::from_millis(2500));
-    assert!(!marker.exists(), "descendant must be terminated with its owned Job Object");
+    assert!(error.to_string().contains("Job Object y todos sus procesos terminaron"), "Job Object should report zero active processes after cleanup: {error}");
+    let active_after_timeout = job.active_processes().expect("retained exact job handle must report active process accounting after timeout");
+    let in_exact_job_after_timeout = unsafe { job.contains_process_handle(process.handle) }.expect("retained fixture process handle must remain queryable against exact job after timeout");
+    let mut in_any_job_after_timeout = 0;
+    assert_ne!(unsafe { IsProcessInJob(process.handle, std::ptr::null_mut(), &mut in_any_job_after_timeout) }, 0, "fixture process membership in any job must be queryable after timeout");
+    let wait = unsafe { WaitForSingleObject(process.handle, 0) };
+    assert_eq!(wait, WAIT_OBJECT_0, "fixture descendant process must be signaled as terminated before return; exact job membership before={in_exact_job_before_timeout}, after={in_exact_job_after_timeout}, any-job after={}, active count before={active_before_timeout}, after={active_after_timeout}", in_any_job_after_timeout != 0);
+    assert_eq!(active_after_timeout, 0, "the exact FlyDock Job Object must have no active processes after timeout");
+    eprintln!("timeout job evidence: exact membership before={in_exact_job_before_timeout}, after={in_exact_job_after_timeout}; any-job after={}; active count before={active_before_timeout}, after={active_after_timeout}; process wait={wait}", in_any_job_after_timeout != 0);
+    assert!(!marker.exists(), "descendant must not reach its post-timeout orphan marker");
+}
+
+#[cfg(windows)]
+struct FixtureProcessHandle {
+    handle: *mut std::ffi::c_void,
+    verified_fixture: bool,
+}
+
+#[cfg(windows)]
+impl Drop for FixtureProcessHandle {
+    fn drop(&mut self) {
+        const WAIT_TIMEOUT: u32 = 258;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if self.verified_fixture && unsafe { WaitForSingleObject(self.handle, 0) } == WAIT_TIMEOUT {
+            let terminated = unsafe { TerminateProcess(self.handle, 1) } != 0;
+            let wait = unsafe { WaitForSingleObject(self.handle, 5_000) };
+            eprintln!("fixture child cleanup: TerminateProcess succeeded={terminated}, wait result={wait}");
+        }
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
 }
 
 #[cfg(windows)]

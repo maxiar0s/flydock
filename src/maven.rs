@@ -296,6 +296,33 @@ pub fn run_build(
     timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<BuildResult, MavenError> {
+    run_build_impl(project, tool, action, timeout, max_output_bytes, #[cfg(windows)] None)
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn run_build_with_job_observer<F>(
+    project: &Path,
+    tool: &MavenTool,
+    action: BuildAction,
+    timeout: Duration,
+    max_output_bytes: usize,
+    observer: F,
+) -> Result<BuildResult, MavenError>
+where
+    F: FnOnce(MavenJobHandle) + Send + 'static,
+{
+    run_build_impl(project, tool, action, timeout, max_output_bytes, Some(Box::new(observer)))
+}
+
+fn run_build_impl(
+    project: &Path,
+    tool: &MavenTool,
+    action: BuildAction,
+    timeout: Duration,
+    max_output_bytes: usize,
+    #[cfg(windows)] observer: Option<Box<dyn FnOnce(MavenJobHandle) + Send>>,
+) -> Result<BuildResult, MavenError> {
     let project = validate_project_directory(project)?;
     let (program, wrapper) = match tool {
         MavenTool::Executable(path) => (path.clone(), false),
@@ -310,7 +337,7 @@ pub fn run_build(
         .map_err(|error| invalid(format!("No se pudo acceder al ejecutable Maven: {error}")))?;
     #[cfg(windows)]
     {
-        run_windows_build(&project, &program, wrapper, action, timeout, max_output_bytes)
+        run_windows_build(&project, &program, wrapper, action, timeout, max_output_bytes, observer)
     }
     #[cfg(not(windows))]
     {
@@ -334,6 +361,7 @@ fn run_windows_build(
     action: BuildAction,
     timeout: Duration,
     max_output_bytes: usize,
+    observer: Option<Box<dyn FnOnce(MavenJobHandle) + Send>>,
 ) -> Result<BuildResult, MavenError> {
     use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -427,6 +455,15 @@ fn run_windows_build(
         let cause = io::Error::last_os_error();
         return stop_job_result(job, format!("No se pudo verificar la membresía de Maven en su Job Object: {cause}"), &output_paths);
     }
+    if let Some(observer) = observer {
+        const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+        let current_process = (-1_isize) as *mut std::ffi::c_void;
+        let mut duplicate = std::ptr::null_mut();
+        if unsafe { DuplicateHandle(current_process, job.raw(), current_process, &mut duplicate, 0, 0, DUPLICATE_SAME_ACCESS) } == 0 {
+            return stop_job_result(job, format!("No se pudo duplicar el Job Object para la observación de prueba: {}", io::Error::last_os_error()), &output_paths);
+        }
+        observer(MavenJobHandle(OwnedWindowsHandle(duplicate)));
+    }
     let resume_count = unsafe { ResumeThread(thread.raw()) };
     if resume_count != 1 {
         let cause = if resume_count == u32::MAX {
@@ -504,30 +541,173 @@ fn active_job_processes(job: *mut std::ffi::c_void) -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn wait_for_job_completion(job: *mut std::ffi::c_void, timeout: Duration) -> Result<(), String> {
-    use std::time::Instant;
-    let deadline = Instant::now() + timeout;
+#[repr(C)]
+struct JobObjectBasicProcessIdList {
+    assigned_processes: u32,
+    process_ids_in_list: u32,
+    process_ids: [usize; 1],
+}
+
+#[cfg(windows)]
+fn job_process_ids(job: *mut std::ffi::c_void) -> Result<Vec<u32>, String> {
+    const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
+    const MAX_TRACKED_PROCESSES: usize = 16_384;
+    let mut capacity = 64_usize;
     loop {
-        match active_job_processes(job) {
-            Some(0) => return Ok(()),
-            Some(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Some(active) => return Err(format!("agotó el tiempo de espera del Job Object; procesos activos={active}")),
-            None => return Err(format!("QueryInformationJobObject falló: {}", io::Error::last_os_error())),
+        if capacity > MAX_TRACKED_PROCESSES {
+            return Err(format!("el Job Object excedió el límite seguro de enumeración de {MAX_TRACKED_PROCESSES} procesos"));
         }
+        let words = capacity.checked_add(2).ok_or_else(|| "desbordamiento del buffer de procesos del Job Object".to_string())?;
+        let mut storage = vec![0_usize; words];
+        let size = std::mem::size_of::<JobObjectBasicProcessIdList>()
+            .checked_add((capacity - 1) * std::mem::size_of::<usize>())
+            .ok_or_else(|| "desbordamiento del tamaño de la lista de procesos del Job Object".to_string())?;
+        let okay = unsafe {
+            QueryInformationJobObject(
+                job,
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                storage.as_mut_ptr().cast(),
+                size as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let info = unsafe { &*(storage.as_ptr().cast::<JobObjectBasicProcessIdList>()) };
+        if okay == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(234) { // ERROR_MORE_DATA
+                capacity = capacity.max(info.assigned_processes as usize).saturating_mul(2);
+                continue;
+            }
+            return Err(format!("QueryInformationJobObject(JobObjectBasicProcessIdList) falló: {error}"));
+        }
+        let count = info.process_ids_in_list as usize;
+        if count > capacity {
+            capacity = count;
+            continue;
+        }
+        let mut ids = Vec::with_capacity(count);
+        for index in 0..count {
+            let id = unsafe { std::ptr::addr_of!(info.process_ids).cast::<usize>().add(index).read() };
+            let id = u32::try_from(id).map_err(|_| format!("PID de Job Object fuera de rango: {id}"))?;
+            ids.push(id);
+        }
+        return Ok(ids);
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_job_completion(job: *mut std::ffi::c_void, timeout: Duration) -> Result<(), String> {
+    let mut observed = Vec::new();
+    wait_for_job_completion_with_observed(job, timeout, &mut observed)
+}
+
+#[cfg(windows)]
+fn retain_current_job_members(job: *mut std::ffi::c_void) -> Result<Vec<(u32, OwnedWindowsHandle)>, String> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let process_ids = job_process_ids(job)?;
+    let mut observed = Vec::with_capacity(process_ids.len());
+    for process_id in process_ids {
+        let process = OwnedWindowsHandle(unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) });
+        if process.is_null() {
+            let open_error = io::Error::last_os_error();
+            if !job_process_ids(job)?.contains(&process_id) {
+                continue;
+            }
+            return Err(format!("no se pudo retener el handle del proceso {process_id} antes de terminar el Job Object: {open_error}"));
+        }
+        let mut in_job = 0;
+        if unsafe { IsProcessInJob(process.raw(), job, &mut in_job) } == 0 {
+            return Err(format!("no se pudo verificar la identidad del proceso {process_id} antes de terminar el Job Object: {}", io::Error::last_os_error()));
+        }
+        if in_job == 0 {
+            if !job_process_ids(job)?.contains(&process_id) {
+                continue;
+            }
+            return Err(format!("el PID {process_id} enumerado antes de terminar no pertenece al handle retenido"));
+        }
+        observed.push((process_id, process));
+    }
+    Ok(observed)
+}
+
+#[cfg(windows)]
+fn wait_for_job_completion_with_observed(
+    job: *mut std::ffi::c_void,
+    timeout: Duration,
+    observed: &mut Vec<(u32, OwnedWindowsHandle)>,
+) -> Result<(), String> {
+    use std::time::Instant;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        let process_ids = job_process_ids(job)?;
+        for process_id in &process_ids {
+            if let Some(index) = observed.iter().position(|(id, _)| id == process_id) {
+                match unsafe { WaitForSingleObject(observed[index].1.raw(), 0) } {
+                    WAIT_TIMEOUT => continue,
+                    WAIT_OBJECT_0 => { observed.swap_remove(index); }
+                    _ => return Err(format!("no se pudo observar la terminación del proceso del Job Object {process_id}: {}", io::Error::last_os_error())),
+                }
+            }
+
+            let process = OwnedWindowsHandle(unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, *process_id) });
+            if process.is_null() {
+                let open_error = io::Error::last_os_error();
+                if !job_process_ids(job)?.contains(process_id) {
+                    continue; // El PID dejó el Job Object mientras se abría: el miembro original ya terminó.
+                }
+                return Err(format!("no se pudo retener un handle para el proceso {process_id} del Job Object: {open_error}"));
+            }
+            let mut in_job = 0;
+            if unsafe { IsProcessInJob(process.raw(), job, &mut in_job) } == 0 {
+                return Err(format!("no se pudo verificar la identidad del proceso {process_id} contra el Job Object: {}", io::Error::last_os_error()));
+            }
+            if in_job == 0 {
+                if !job_process_ids(job)?.contains(process_id) {
+                    continue; // El handle pudo abrir un PID reutilizado después de salir el miembro original.
+                }
+                return Err(format!("el PID {process_id} enumerado por el Job Object no pertenece al handle abierto"));
+            }
+            observed.push((*process_id, process));
+        }
+
+        let mut all_signaled = true;
+        for (process_id, process) in observed.iter() {
+            match unsafe { WaitForSingleObject(process.raw(), 0) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => all_signaled = false,
+                _ => return Err(format!("no se pudo observar la terminación del proceso del Job Object {process_id}: {}", io::Error::last_os_error())),
+            }
+        }
+        if process_ids.is_empty() && all_signaled {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let pending = observed.iter().filter(|(_, process)| unsafe { WaitForSingleObject(process.raw(), 0) } == WAIT_TIMEOUT).count();
+            return Err(format!("agotó el tiempo de espera de terminación de procesos del Job Object; PIDs enumerados={}, handles sin señal={pending}", process_ids.len()));
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(windows)]
 fn terminate_and_confirm_job(job: &OwnedWindowsHandle) -> bool {
-    let _termination_succeeded = unsafe { TerminateJobObject(job.raw(), 1) } != 0;
-    wait_for_job_completion(job.raw(), Duration::from_secs(5)).is_ok()
+    let retained = retain_current_job_members(job.raw());
+    unsafe { TerminateJobObject(job.raw(), 1); }
+    let Ok(mut observed) = retained else { return false; };
+    wait_for_job_completion_with_observed(job.raw(), Duration::from_secs(5), &mut observed).is_ok()
 }
 
 #[cfg(windows)]
 fn retain_job_and_retry_termination(job: OwnedWindowsHandle, output_paths: Vec<PathBuf>) {
     let _ = std::thread::Builder::new().name("flydock-maven-job-reaper".into()).spawn(move || {
         loop {
-            if active_job_processes(job.raw()) == Some(0) {
+            if terminate_and_confirm_job(&job) {
                 drop(job);
                 for path in output_paths {
                     while fs::remove_file(&path).is_err() && path.exists() {
@@ -536,7 +716,6 @@ fn retain_job_and_retry_termination(job: OwnedWindowsHandle, output_paths: Vec<P
                 }
                 return;
             }
-            unsafe { TerminateJobObject(job.raw(), 1); }
             std::thread::sleep(Duration::from_millis(100));
         }
     });
@@ -755,6 +934,32 @@ struct JobObjectExtendedLimitInformation {
 }
 
 #[cfg(windows)]
+#[doc(hidden)]
+pub struct MavenJobHandle(OwnedWindowsHandle);
+
+#[cfg(windows)]
+impl MavenJobHandle {
+    /// Checks membership in this exact job for a caller-owned process handle.
+    ///
+    /// # Safety
+    /// `process` must be a valid process handle for the duration of the call.
+    pub unsafe fn contains_process_handle(&self, process: *mut std::ffi::c_void) -> io::Result<bool> {
+        if process.is_null() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "process handle is null"));
+        }
+        let mut in_job = 0;
+        if unsafe { IsProcessInJob(process, self.0.raw(), &mut in_job) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(in_job != 0)
+    }
+
+    pub fn active_processes(&self) -> io::Result<u32> {
+        active_job_processes(self.0.raw()).ok_or_else(io::Error::last_os_error)
+    }
+}
+
+#[cfg(windows)]
 struct OwnedWindowsHandle(*mut std::ffi::c_void);
 
 #[cfg(windows)]
@@ -779,6 +984,8 @@ impl Drop for OwnedWindowsHandle {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateJobObjectW(attributes: *const std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
+    fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+    fn DuplicateHandle(source_process: *mut std::ffi::c_void, source: *mut std::ffi::c_void, target_process: *mut std::ffi::c_void, target: *mut *mut std::ffi::c_void, desired_access: u32, inherit: i32, options: u32) -> i32;
     fn SetInformationJobObject(job: *mut std::ffi::c_void, class: u32, info: *mut std::ffi::c_void, size: u32) -> i32;
     fn QueryInformationJobObject(job: *mut std::ffi::c_void, class: u32, info: *mut std::ffi::c_void, size: u32, returned: *mut u32) -> i32;
     fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
