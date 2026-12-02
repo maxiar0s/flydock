@@ -10,4 +10,7 @@ serde_json = "1"
 rfd = "0.15"
 quick-xml = "0.41"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]

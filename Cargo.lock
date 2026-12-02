@@ -915,6 +915,7 @@ name = "flydock"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "libc",
  "quick-xml",
  "rfd",
  "serde",
