@@ -15,15 +15,19 @@ Windows-first desktop prototype using Rust and egui.
 - S9: "Build Manager    Compilar y limpiar proyectos."
 - S10: "Deployment Manager    Desplegar, redesplegar y retirar aplicaciones WAR/EAR."
 - S11: "Avisar y no reemplazar"
+- S12: "no veo que se pueda hacer scroll"
+- S13: "la parte las secciones wildfly y la de proyecto maven, lo mejor seria dejarlo en 2 columnas en lugar de 2 filas, es decir una seccion al lado de la otra, para usar mejor el espacio"
+- S14: "los resultados y logs deberian estar fuera de las 2 col, en otra fila."
 
 ## Tasks
 
 - T1 [S1, S2, S5, S7] Build application foundation and persistent server registration. Route: worker. Commit: pending.
-- T2 [S3, S4, S6] Prepare launcher, logs and manual-stop prototype. Route: worker. Commit: pending.
+- T2 [S3, S4, S6] Prepare launcher, logs and manual-stop prototype. Route: worker. Commit: ee9d8d0, 86c22ba; real-server verification pending.
 - T3 [S1-S7] Verify integrated prototype and document usage. Route: verify. Commit: pending.
 - T4 [S3, S6] Implement safe FlyDock stop later. Route: deferred. Commit: pending.
-- T5 [S8, S9] Associate a Maven project and build it. Route: worker. Commit: pending.
-- T6 [S8, S10] Deploy a selected WAR to WildFly. Route: worker. Commit: pending.
+- T5 [S8, S9] Associate a Maven project and build it. Route: worker. Commit: 06a0ae3, 8345f8b, 86c22ba; real-project verification pending.
+- T6 [S8, S10, S11] Deploy a selected WAR to WildFly. Route: worker. Commit: 8e599c2 (offline plan only); deployment pending.
+- T7 [S12, S13, S14] Make logs scrollable, arrange server and project controls in columns, and put outputs below. Route: worker. Commit: pending.
 
 ## Log
 
@@ -38,3 +42,5 @@ Windows-first desktop prototype using Rust and egui.
 - L9: "no ingreso a la consola, solo levanto el wildfly + el deploy y voy revisando logs"
 - L10: "Avisar y no reemplazar"
 - L11: "apunta a una version inicial, para empezar a probar"
+- L12: "no se si sigue corriendo mas abajo? o llega hasta ahi nomas? no veo que se pueda hacer scroll. ademas la parte las secciones wildfly y la de proyecto maven, lo mejor seria dejarlo en 2 columnas en lugar de 2 filas, es decir una seccion al lado de la otra, para usar mejor el espacio"
+- L13: "los resultados y logs deberian estar fuera de las 2 col, en otra fila. me dice que ya tengo algo en el 9990, como puedo matar ese proceso?"

@@ -31,7 +31,7 @@ On Windows, use **Iniciar WildFly** to launch the registered `bin/standalone.bat
 
 **Stop is not supported yet.** FlyDock neither sends a shutdown request nor kills a process. Do not assume VS Code can stop a server started by FlyDock: that behavior has not been verified. If you want to stop a server from VS Code for now, launch it from a VS Code terminal/task that VS Code itself owns, and use that terminal/task's normal stop control. The disabled FlyDock control explains this limitation. FlyDock never force-kills a process or sends a shutdown request to an unverified server.
 
-The application displays a rolling, bounded tail of up to 64 KiB from the launched process's stdout/stderr. It is an in-memory view and is not retained when the application closes. WildFly's own log files are not edited. The lifecycle controls are Windows-only; elsewhere they report that limitation.
+The application displays a rolling, bounded tail of up to 64 KiB from the launched process's stdout/stderr in its own scrollable server-log area. **Seguir salida nueva** is enabled by default; turn it off to scroll back through retained output without new lines pulling the view to the bottom. While the launcher is running, FlyDock requests periodic UI repaints so arriving log lines appear without requiring another interaction. The WildFly and Maven control sections sit side by side in wide windows and stack vertically in narrow windows. The server log and Maven build result are displayed in separate full-width panels below both control sections. Logs are an in-memory view and are not retained when the application closes. WildFly's own log files are not edited. The lifecycle controls are Windows-only; elsewhere they report that limitation.
 
 ## Maven project and build
 
